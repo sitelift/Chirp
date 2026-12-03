@@ -1,0 +1,5 @@
+# The static musl build: ring (rustls' crypto) compiles a little freestanding
+# C and assembly, which the system compiler handles fine for this target; no
+# musl-gcc needed. An existing CC_x86_64_unknown_linux_musl wins.
+[env]
+CC_x86_64_unknown_linux_musl = "cc"

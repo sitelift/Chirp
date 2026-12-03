@@ -1,0 +1,30 @@
+# chirp-client: the thin Linux dictation client (see README.md). A crate of
+# its own, separate from the Windows app in src-tauri/.
+[package]
+name = "chirp-client"
+version = "0.1.0"
+edition = "2021"
+description = "Chirp's thin Linux client: records the microphone, streams it to a Chirp server and pastes the text that comes back."
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "chirp-client"
+path = "src/main.rs"
+
+[dependencies]
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+hound = "3.5.1"
+libc = "0.2.191"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "process", "io-util", "io-std", "time", "sync", "net"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
