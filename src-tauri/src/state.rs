@@ -1,15 +1,8 @@
 use serde::{Deserialize, Serialize};
-use sherpa_onnx::OfflineRecognizer;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-/// Thread-safe wrapper for sherpa-onnx OfflineRecognizer.
-/// SAFETY: sherpa-onnx's C API is internally thread-safe (all state is behind
-/// mutexes in the C++ implementation). We additionally wrap in Arc and only
-/// call from spawn_blocking tasks. See: k2-fsa/sherpa-onnx c-api.h
-pub struct SherpaRecognizer(pub OfflineRecognizer);
-unsafe impl Send for SherpaRecognizer {}
-unsafe impl Sync for SherpaRecognizer {}
+pub use crate::asr::SherpaRecognizer;
 
 /// Recording lifecycle state
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

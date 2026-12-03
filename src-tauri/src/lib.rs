@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod asr;
 pub mod audio;
 mod capture;
 pub mod performance;

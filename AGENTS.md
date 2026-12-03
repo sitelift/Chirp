@@ -96,7 +96,8 @@ The backend only builds on Windows. Cross-checking from Linux fails in C build s
 | `ai.rs` | Per-provider keys (Anthropic, OpenAI) in Windows Credential Manager (`keyring`), validation, live AI status events. |
 | `levels.rs` | Per-device input levels for the microphone picker. |
 | `audio.rs` | cpal capture, resampling to 16 kHz mono, Silero VAD segmentation, amplitude events. |
-| `transcribe.rs` | sherpa-onnx Parakeet model download, loading, inference. |
+| `transcribe.rs` | sherpa-onnx Parakeet model paths, download, CPU/CUDA selection and loading. |
+| `asr.rs` | The portable recognizer: build it from a model directory, decode, dropped-segment recovery, long-recording chunks. No Tauri or Windows imports; `server/` (see `docs/v2/SERVER.md`) compiles it too. |
 | `cleanup.rs` | The deterministic pass: spoken commands ("comma", "new line", ...), plus segment joining for speculative prefixes. Fillers, numbers and spellings are the cleanup model's job. |
 | `router.rs` / `llm.rs` / `speculative.rs` / `context.rs` | When to call the LLM, the cleanup client (Anthropic or OpenAI; shared, updatable provider and keys), speculative cleanup at VAD pauses, active-app context. |
 | `hotkey.rs` + `hotkey_input.rs` | Global hotkeys: physical bindings and matching; one input thread owns the low-level hooks, binding capture (with live key labels), and Esc-to-cancel while dictating. See `docs/v2/HOTKEYS.md`. |
