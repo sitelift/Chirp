@@ -1,0 +1,32 @@
+[package]
+name = "chirp-server"
+version = "0.1.0"
+description = "Chirp's speech recognizer as a headless program (spike)"
+license = "MIT"
+edition = "2021"
+publish = false
+
+# Not part of the desktop app's build: this package compiles the app's
+# portable recognizer files (src-tauri/src/asr.rs, cleanup.rs) by path and
+# needs neither Tauri nor any Windows API.
+
+[[bin]]
+name = "chirp-server"
+path = "src/main.rs"
+
+[features]
+# Static sherpa-onnx (CPU) by default: one binary, no shared libraries.
+# A CUDA build links a GPU sherpa-onnx shared library instead; see
+# docs/v2/SERVER.md.
+default = ["static"]
+static = ["sherpa-onnx/static"]
+shared = ["sherpa-onnx/shared"]
+
+[dependencies]
+# Same version as the app (src-tauri/Cargo.toml).
+sherpa-onnx = { version = "=1.12.36", default-features = false }
+hound = "3.5"
+log = "0.4"
+regex = "1"
+serde_json = "1.0"
+tiny_http = "0.12"
