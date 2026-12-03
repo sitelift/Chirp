@@ -211,6 +211,7 @@ mod dictation {
         let state = Arc::new(AppState {
             shared: Arc::new(Shared::new(Arc::new(Words), config).with_cleaner(cleaner)),
             token: None,
+            activity: Default::default(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

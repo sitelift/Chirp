@@ -37,7 +37,7 @@ pub struct Renew {
     pub probe: Probe,
 }
 
-/// The current recognizer, or none while it is being rebuilt.
+/// The current recognizer, or none while it is being loaded or rebuilt.
 pub struct Current {
     tx: watch::Sender<Option<Arc<dyn Recognizer>>>,
 }
@@ -47,12 +47,22 @@ impl Current {
         Current { tx: watch::Sender::new(Some(recognizer)) }
     }
 
+    /// No recognizer yet: the server loads it in the background at start
+    /// and puts it here with `set`.
+    pub fn empty() -> Self {
+        Current { tx: watch::Sender::new(None) }
+    }
+
+    pub fn set(&self, recognizer: Arc<dyn Recognizer>) {
+        self.tx.send_replace(Some(recognizer));
+    }
+
     /// The recognizer if it is there now.
     pub fn now(&self) -> Option<Arc<dyn Recognizer>> {
         self.tx.borrow().clone()
     }
 
-    /// The recognizer, waiting up to `limit` for a rebuild to finish.
+    /// The recognizer, waiting up to `limit` for a load or rebuild to finish.
     pub async fn wait(&self, limit: Duration) -> Result<Arc<dyn Recognizer>, String> {
         let mut rx = self.tx.subscribe();
         let found = match tokio::time::timeout(limit, rx.wait_for(Option::is_some)).await {

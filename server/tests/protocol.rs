@@ -45,6 +45,7 @@ async fn start_server(recognizer: Arc<dyn Recognizer>, config: Config, token: Op
     let state = Arc::new(AppState {
         shared: Arc::new(Shared::new(recognizer, config)),
         token: token.map(str::to_string),
+        activity: Default::default(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -129,6 +130,65 @@ async fn ready_partials_final_then_close() {
     assert_eq!(text, "w0 w1 w2 w3 w4 w5");
     assert_eq!(*audio_seconds, 3.0);
     assert_eq!(*cleanup_ms, 0);
+}
+
+#[tokio::test]
+async fn without_live_decoding_only_final_is_sent_and_decoded_once() {
+    let fake = Arc::new(Fake::default());
+    let addr = start_server(fake.clone(), Config { live: false, ..fast_config() }, None).await;
+    let mut ws = ready(addr).await;
+    send_audio(&mut ws, 2.0, Duration::from_millis(5)).await;
+    send_text(&mut ws, r#"{"type":"stop"}"#).await;
+    let messages = rest(&mut ws).await;
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    let Some(ServerMessage::Final { text, .. }) = messages.last() else { panic!("{messages:?}") };
+    assert_eq!(text, "w0 w1 w2 w3");
+    assert_eq!(*fake.calls.lock().unwrap(), vec![32_000], "one decode, of everything, at stop");
+}
+
+#[tokio::test]
+async fn a_dictation_is_accepted_while_the_recognizer_loads() {
+    let shared = Arc::new(Shared::loading(fast_config()));
+    let state = Arc::new(AppState { shared: shared.clone(), token: None, activity: Default::default() });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router(state.clone())).await.unwrap() });
+    let mut ws = ready(addr).await;
+    send_audio(&mut ws, 1.0, Duration::from_millis(5)).await;
+    send_text(&mut ws, r#"{"type":"stop"}"#).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    shared.recognizer.set(Arc::new(Fake::default()));
+    let messages = rest(&mut ws).await;
+    let Some(ServerMessage::Final { text, .. }) = messages.last() else { panic!("{messages:?}") };
+    assert_eq!(text, "w0 w1");
+}
+
+#[tokio::test]
+async fn activity_is_busy_during_a_dictation_and_idle_after() {
+    let activity = Arc::new(chirp_server::server::Activity::default());
+    let state = Arc::new(AppState {
+        shared: Arc::new(Shared::new(Arc::new(Fake::default()), fast_config())),
+        token: None,
+        activity: activity.clone(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(activity.idle_for() >= Duration::from_millis(50), "idle counts from the start");
+    let mut ws = ready(addr).await;
+    assert!(activity.busy());
+    assert_eq!(activity.idle_for(), Duration::ZERO);
+    send_text(&mut ws, r#"{"type":"stop"}"#).await;
+    rest(&mut ws).await;
+    for _ in 0..100 {
+        if !activity.busy() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!activity.busy());
+    assert!(activity.idle_for() < Duration::from_secs(1), "idle counts again from the end of the dictation");
 }
 
 #[tokio::test]

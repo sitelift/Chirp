@@ -1,12 +1,13 @@
 //! chirp-server: the command line. See docs/v2/SERVER.md.
-use chirp_server::engine::{self, LoadOptions, Requested};
+use chirp_server::engine::{self, LoadOptions};
 use chirp_server::memory::{self, Renew};
 use chirp_server::normalizer::{self, Cleaner};
 use chirp_server::protocol::{Context, Kind};
-use chirp_server::server::{self, AppState};
+use chirp_server::server::{self, Activity, AppState};
 use chirp_server::session::{self, Shared};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,8 +16,11 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:8765";
 const USAGE: &str = "usage:
   chirp-server serve [--listen ADDR:PORT] [--token-file PATH] [MODEL OPTIONS]
                      [--partial-interval-ms N]  (default 300; shorter makes
-                     more stable words wrong, see docs/v2/SERVER.md)
+                     more stable words wrong, see docs/v2/SERVER.md; 0: no
+                     live words, nothing is decoded before `stop`)
                      [--rebuild-above-mb N]  (default 4096; 0: never)
+                     [--exit-idle-s N]  (stop after N seconds without a
+                     dictation; for systemd socket activation)
                      [CLEANUP OPTIONS]
   chirp-server transcribe <file.wav> [MODEL OPTIONS]
   chirp-server download-model [--models DIR] fp32|cpu
@@ -26,6 +30,12 @@ serve       Dictation over WebSocket at ws://ADDR:PORT/dictate (docs/v2/PROTOCOL
             Listens on 127.0.0.1:8765 by default. Any address other than a
             loopback one needs --token-file: clients then send the file's token
             as `Authorization: Bearer <token>`. No TLS: put a reverse proxy in front.
+            Dictations are accepted at once; the model loads meanwhile.
+            Started by systemd socket activation, the server uses the socket
+            systemd passes instead of --listen. With --exit-idle-s it then
+            runs, and holds memory, only around dictations: the first
+            connection starts it, and it stops when none has come for N seconds
+            (docs/v2/SERVER.md).
             On the graphics card, a dictation that leaves the recognizer holding more
             than --rebuild-above-mb of card memory makes the server rebuild it in the
             background, which gives the memory back (docs/v2/SERVER.md).
@@ -113,60 +123,97 @@ fn no_more(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn number(args: &mut Vec<String>, name: &str) -> Result<Option<u64>, String> {
+    take_option(args, name)?.map(|v| v.parse::<u64>().map_err(|_| format!("{name} {v}: not a number"))).transpose()
+}
+
 fn cmd_serve(mut args: Vec<String>) -> Result<(), String> {
-    let listen = take_option(&mut args, "--listen")?.unwrap_or_else(|| DEFAULT_LISTEN.into());
+    let listen = take_option(&mut args, "--listen")?;
     let token_file = take_option(&mut args, "--token-file")?.map(PathBuf::from);
-    let interval = take_option(&mut args, "--partial-interval-ms")?
-        .map(|v| v.parse::<u64>().map_err(|_| format!("--partial-interval-ms {v}: not a number")))
-        .transpose()?;
-    let rebuild_above = take_option(&mut args, "--rebuild-above-mb")?
-        .map(|v| v.parse::<u64>().map_err(|_| format!("--rebuild-above-mb {v}: not a number")))
-        .transpose()?
-        .unwrap_or(memory::DEFAULT_REBUILD_ABOVE_MB);
+    let interval = number(&mut args, "--partial-interval-ms")?;
+    let rebuild_above = number(&mut args, "--rebuild-above-mb")?.unwrap_or(memory::DEFAULT_REBUILD_ABOVE_MB);
+    let exit_idle = number(&mut args, "--exit-idle-s")?.filter(|&s| s > 0).map(Duration::from_secs);
     let opts = load_options(&mut args)?;
     let cleaner = cleaner(&mut args)?;
     no_more(&args)?;
 
-    let addr: SocketAddr = listen.parse().map_err(|e| format!("--listen {listen}: {e}"))?;
+    let (listener, addr) = match server::inherited_listener()? {
+        Some(listener) => {
+            if listen.is_some() {
+                return Err("systemd passed the listening socket: leave out --listen".into());
+            }
+            let addr = listener.local_addr().map_err(|e| e.to_string())?;
+            (listener, addr)
+        }
+        None => {
+            let listen = listen.unwrap_or_else(|| DEFAULT_LISTEN.into());
+            let addr: SocketAddr = listen.parse().map_err(|e| format!("--listen {listen}: {e}"))?;
+            // Bind before loading so a taken port fails at once.
+            (std::net::TcpListener::bind(addr).map_err(|e| format!("listen on {addr}: {e}"))?, addr)
+        }
+    };
     let token = server::check_listen(&addr, token_file.as_deref())?;
-    // Bind before loading so a taken port fails at once.
-    let listener = std::net::TcpListener::bind(addr).map_err(|e| format!("listen on {addr}: {e}"))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
 
-    let loaded = engine::load(&opts)?;
-    log::info!("{}", loaded.describe());
-    chirp_server::pipeline::warm_up();
     let mut config = session::Config::default();
-    if let Some(ms) = interval {
-        config.partial_interval = Duration::from_millis(ms.max(50));
+    match interval {
+        Some(0) => config.live = false,
+        Some(ms) => config.partial_interval = Duration::from_millis(ms.max(50)),
+        None => {}
     }
     log::info!(
-        "listening on ws://{addr}/dictate ({}), live decode every {} ms",
+        "listening on ws://{addr}/dictate ({}), {}{}",
         if token.is_some() { "token required" } else { "loopback, no token" },
-        config.partial_interval.as_millis()
+        if config.live {
+            format!("live decode every {} ms", config.partial_interval.as_millis())
+        } else {
+            "no live decode".into()
+        },
+        exit_idle.map(|d| format!(", stopping after {} s without a dictation", d.as_secs())).unwrap_or_default()
     );
+
+    // Loading takes about 2 s on a graphics card. It runs beside the
+    // listener, so a dictation that starts meanwhile is accepted and its
+    // audio received; only its `stop` waits for the recognizer.
+    let build: Arc<dyn Fn() -> Result<Arc<dyn engine::Recognizer>, String> + Send + Sync> = Arc::new(move || {
+        let loaded = engine::load(&opts)?;
+        log::info!("{}", loaded.describe());
+        Ok(Arc::new(loaded.recognizer) as Arc<dyn engine::Recognizer>)
+    });
+    // On the processor the card memory of this process is 0, so this never rebuilds there.
+    let renew = (rebuild_above > 0).then(|| {
+        let build = build.clone();
+        Renew { above_bytes: rebuild_above << 20, build: Box::new(move || build()), probe: Box::new(memory::card_memory) }
+    });
+    let shared = Arc::new(Shared::loading(config).with_cleaner(cleaner.clone()).with_renew(renew));
+    std::thread::spawn({
+        let shared = shared.clone();
+        move || {
+            chirp_server::pipeline::warm_up();
+            match build() {
+                Ok(recognizer) => shared.recognizer.set(recognizer),
+                Err(e) => {
+                    eprintln!("chirp-server: {e}");
+                    std::process::exit(2);
+                }
+            }
+            if let Some(used) = memory::card_memory().filter(|&b| b > 0) {
+                if rebuild_above > 0 {
+                    log::info!(
+                        "card memory: {} MB; the recognizer is rebuilt after a dictation that leaves more than {rebuild_above} MB",
+                        used >> 20
+                    );
+                } else {
+                    log::info!("card memory: {} MB", used >> 20);
+                }
+            }
+        }
+    });
     if let Some(cleaner) = &cleaner {
         cleaner.warm_up();
     }
-    let renew = (loaded.provider == "cuda" && rebuild_above > 0).then(|| {
-        let opts = LoadOptions { provider: Requested::Cuda, models: opts.models.clone(), model_dir: Some(loaded.dir.clone()) };
-        if let Some(used) = memory::card_memory() {
-            log::info!("card memory: {} MB; the recognizer is rebuilt after a dictation that leaves more than {rebuild_above} MB", used >> 20);
-        }
-        Renew {
-            above_bytes: rebuild_above << 20,
-            build: Box::new(move || {
-                let loaded = engine::load(&opts)?;
-                log::info!("{}", loaded.describe());
-                Ok(Arc::new(loaded.recognizer) as Arc<dyn engine::Recognizer>)
-            }),
-            probe: Box::new(memory::card_memory),
-        }
-    });
-    let state = Arc::new(AppState {
-        shared: Arc::new(Shared::new(Arc::new(loaded.recognizer), config).with_cleaner(cleaner).with_renew(renew)),
-        token,
-    });
+    let activity = Arc::new(Activity::default());
+    let state = Arc::new(AppState { shared, token, activity: activity.clone() });
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     runtime.block_on(async move {
@@ -178,21 +225,44 @@ fn cmd_serve(mut args: Vec<String>) -> Result<(), String> {
             .tap_io(|tcp| {
                 let _ = tcp.set_nodelay(true);
             });
+        let idle = Arc::new(AtomicBool::new(false));
         axum::serve(listener, server::router(state))
-            .with_graceful_shutdown(shutdown())
+            .with_graceful_shutdown(shutdown(activity.clone(), exit_idle, idle.clone()))
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        // A dictation accepted in the instant the idle time ran out is
+        // finished before the process goes. (One that arrives later waits in
+        // systemd's socket and starts the server again.)
+        while idle.load(Ordering::SeqCst) && activity.busy() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<(), String>(())
     })?;
     log::info!("stopped");
     Ok(())
 }
 
-/// Ctrl-C or SIGTERM (`podman stop`, systemd).
-async fn shutdown() {
+/// Ctrl-C or SIGTERM (`podman stop`, systemd), or `exit_idle` without a
+/// connection, which sets `idle`.
+async fn shutdown(activity: Arc<Activity>, exit_idle: Option<Duration>, idle: Arc<AtomicBool>) {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+    let unused = async {
+        let Some(limit) = exit_idle else { return std::future::pending().await };
+        loop {
+            let quiet = activity.idle_for();
+            if quiet >= limit {
+                return;
+            }
+            tokio::time::sleep(limit - quiet).await;
+        }
+    };
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
+        _ = unused => {
+            idle.store(true, Ordering::SeqCst);
+            log::info!("no dictation for {} s: stopping, which frees the memory", exit_idle.unwrap_or_default().as_secs());
+        }
     }
 }
 

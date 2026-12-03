@@ -23,7 +23,8 @@ It also reads the app's pinned download list, `src-tauri/downloads.json`.
 
 ```text
 chirp-server serve [--listen ADDR:PORT] [--token-file PATH] [MODEL OPTIONS]
-                   [--partial-interval-ms N] [--rebuild-above-mb N] [CLEANUP OPTIONS]
+                   [--partial-interval-ms N] [--rebuild-above-mb N] [--exit-idle-s N]
+                   [CLEANUP OPTIONS]
 chirp-server transcribe <file.wav> [MODEL OPTIONS]
 chirp-server download-model [--models DIR] fp32|cpu
 chirp-server clean --cleanup-url URL [--kind KIND] [--app CLASS] [CLEANUP OPTIONS]
@@ -33,7 +34,11 @@ CLEANUP OPTIONS: --cleanup-url URL, --cleanup-deadline-ms N (400), --cleanup-mod
 ```
 
 - `serve`: dictation over WebSocket at `ws://ADDR:PORT/dictate`, default
-  `127.0.0.1:8765`. The model is loaded once at start and stays loaded.
+  `127.0.0.1:8765`. The model is loaded once, in the background at start,
+  and stays loaded: a dictation that starts meanwhile gets `ready` at once
+  and its audio is received, and only its `stop` waits for the model. With
+  `--exit-idle-s` the server stops when no dictation has come for that long
+  (see "Running only around dictations").
 - `transcribe`: prints the text of a 16 kHz WAV file exactly as `final`
   would have it (the app's complete-recording path, then spoken commands).
 - `download-model`: fetches a model and checks its SHA-256 hashes (below).
@@ -47,7 +52,13 @@ time. The server never logs dictated text.
 ## How a dictation is decoded
 
 Parakeet here is an offline recognizer: it has no streaming state. "Live"
-therefore means decoding the audio received so far again and again:
+therefore means decoding the audio received so far again and again.
+`--partial-interval-ms 0` turns that off, for a client that shows no words
+while you speak: no `partial` is sent and nothing is decoded before `stop`,
+except the whole chunks of a long dictation (step 4), which never change.
+The final text is the same either way. `stop` to recognized text stayed in
+the same range without live decoding: 20, 59 and 53 ms for recordings of
+2.2, 6.8 and 10.2 s on the RTX 4080 SUPER (one run each).
 
 1. Every 300 ms (`--partial-interval-ms`), when new audio has arrived and no
    decode is running, the audio so far is decoded on a blocking thread, off
@@ -436,6 +447,62 @@ SHERPA_ONNX_LIB_DIR=/path/to/sherpa-onnx-gpu/lib \
 ```
 
 The container image does exactly this.
+
+## Running only around dictations
+
+A graphics card that is also used for other things (games) should not hold
+4.5 GB for a dictation server all day. With systemd socket activation the
+server runs, and holds memory, only around dictations:
+
+- systemd holds the port. The first connection starts the server and waits
+  in the socket meanwhile. Started this way (`LISTEN_PID` and `LISTEN_FDS`
+  set), `chirp-server` serves on the socket systemd passes; leave out
+  `--listen`. Podman hands the socket on to the container.
+- The server accepts the dictation at once and receives its audio while the
+  model loads (about 2 s); the cleanup step's first request is tried until
+  its endpoint answers, and a dictation that ends before that waits for it.
+- `--exit-idle-s N` stops the server when no connection has been open for N
+  seconds. Stopping the process is the only way to give all of the card
+  memory back: dropping the recognizer inside a running process leaves the
+  CUDA context (264 MB).
+
+Units for a Podman Quadlet (the socket is a plain systemd unit of the same
+name as the container's service):
+
+```ini
+# chirp.socket
+[Socket]
+ListenStream=127.0.0.1:8765
+NoDelay=true
+[Install]
+WantedBy=sockets.target
+
+# chirp.container
+[Unit]
+Wants=chirp-cleanup.service
+[Container]
+Image=chirp-server
+AddDevice=nvidia.com/gpu=all
+Network=host
+Volume=chirp-models:/models
+Exec=serve --provider cuda --exit-idle-s 300 --cleanup-url http://127.0.0.1:8766
+[Service]
+Restart=on-failure
+```
+
+The cleanup model's unit (llama-server) gets `StopWhenUnneeded=yes` and no
+`[Install]` section: `Wants=` starts it with the server, and it stops when
+the server has.
+
+Measured on the RTX 4080 SUPER, the server stopped and the card empty, one
+dictation of a 2.2 s recording through a TLS reverse proxy: the container
+was up and accepting 0.14 s after the connection arrived, the cleanup model
+answered after 0.53 s, the recognizer was loaded after 2.26 s, and `final`
+came 229 ms after `stop`. So only a dictation shorter than about 2.3 s
+waits for the cold start, and only until 2.3 s after it began. With the
+server warm, the same recording's `final` came 20 ms after `stop`. Five
+minutes after the last dictation both processes had stopped and held no
+card memory.
 
 ## Container
 

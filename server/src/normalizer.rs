@@ -17,6 +17,7 @@ use crate::protocol::{Context, Kind};
 use crate::router;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 /// The system prompt S1-mini was trained with, word for word.
@@ -157,7 +158,13 @@ pub struct Cleaner {
     model: String,
     agent: ureq::Agent,
     pub deadline: Duration,
+    /// False from `warm_up` until the endpoint has answered or the wait for
+    /// it is over.
+    settled: watch::Sender<bool>,
 }
+
+/// How long `warm_up` keeps trying an endpoint that does not answer yet.
+const START_WAIT: Duration = Duration::from_secs(20);
 
 /// What the cleanup step did, for `final` and the log.
 pub struct Outcome {
@@ -182,6 +189,7 @@ impl Cleaner {
             model: model.to_string(),
             agent,
             deadline,
+            settled: watch::Sender::new(true),
         })
     }
 
@@ -263,7 +271,6 @@ impl Cleaner {
     /// "Tuesday. Actually no, Wednesday." kept the correction, and lists said
     /// over several sentences stayed prose (docs/v2/SERVER.md).
     pub async fn finish(self: &Arc<Self>, text: &str, context: &Context) -> Outcome {
-        let start = Instant::now();
         let style = match decide(text, context) {
             Decision::Clean(style) => style,
             other => {
@@ -275,6 +282,10 @@ impl Cleaner {
                 return Outcome { text: text.to_string(), cleanup_ms: 0 };
             }
         };
+        // A dictation that ends while the endpoint is still starting waits
+        // for it, as it waits for the recognizer, and is cleaned like any other.
+        let _ = self.settled.subscribe().wait_for(|settled| *settled).await;
+        let start = Instant::now();
         let result = self.clean_text(text, style, start + self.deadline).await;
         let cleanup_ms = crate::engine::ms(start).round() as u64;
         match result {
@@ -294,16 +305,34 @@ impl Cleaner {
         }
     }
 
-    /// One small request at start, so the first dictation does not pay for
-    /// the connection and the model's first run. A failure is only logged:
-    /// the endpoint may start later.
+    /// At start, in the background: one small request, so the first
+    /// dictation does not pay for the connection and the model's first run.
+    /// The endpoint may be starting too (loading its model), so the request
+    /// is tried again until it answers or `START_WAIT` has passed; dictations
+    /// that end meanwhile wait for that. A failure is only logged: the
+    /// endpoint may start later.
     pub fn warm_up(self: &Arc<Self>) {
-        let start = Instant::now();
-        let style = style_for(Kind::Other).expect("other is cleaned");
-        match self.request("so um this is a test", style, Duration::from_secs(10)) {
-            Ok(_) => log::info!("cleanup: {} answers, warmup {:.0} ms", self.endpoint, crate::engine::ms(start)),
-            Err(e) => log::warn!("cleanup: {} did not answer at start: {e}; dictations go uncleaned until it does", self.endpoint),
-        }
+        self.settled.send_replace(false);
+        let cleaner = self.clone();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let style = style_for(Kind::Other).expect("other is cleaned");
+            let result = loop {
+                match cleaner.request("so um this is a test", style, Duration::from_secs(10)) {
+                    Ok(_) => break Ok(()),
+                    Err(e) if start.elapsed() >= START_WAIT => break Err(e),
+                    Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                }
+            };
+            match result {
+                Ok(()) => log::info!("cleanup: {} answers, {:.0} ms after start", cleaner.endpoint, crate::engine::ms(start)),
+                Err(e) => log::warn!(
+                    "cleanup: {} did not answer at start: {e}; dictations go uncleaned until it does",
+                    cleaner.endpoint
+                ),
+            }
+            cleaner.settled.send_replace(true);
+        });
     }
 }
 

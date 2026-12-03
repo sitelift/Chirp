@@ -34,6 +34,10 @@ use tokio::time::{sleep_until, timeout};
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Decode while audio arrives and send `partial` messages. Off: nothing
+    /// is decoded before `stop`, except the whole chunks of a long dictation
+    /// (those never change, and settling them early keeps `stop` quick).
+    pub live: bool,
     /// Time between the starts of two live decodes.
     pub partial_interval: Duration,
     /// How long a new dictation waits for the one before it to finish.
@@ -51,6 +55,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            live: true,
             partial_interval: Duration::from_millis(DEFAULT_PARTIAL_INTERVAL_MS),
             busy_wait: Duration::from_secs(3),
             start_timeout: Duration::from_secs(10),
@@ -81,8 +86,18 @@ pub struct Shared {
 
 impl Shared {
     pub fn new(recognizer: Arc<dyn Recognizer>, config: Config) -> Self {
+        Self::with(Current::new(recognizer), config)
+    }
+
+    /// Without a recognizer yet: dictations are accepted at once, and `stop`
+    /// waits for the recognizer that `recognizer.set` brings.
+    pub fn loading(config: Config) -> Self {
+        Self::with(Current::empty(), config)
+    }
+
+    fn with(current: Current, config: Config) -> Self {
         Shared {
-            recognizer: Arc::new(Current::new(recognizer)),
+            recognizer: Arc::new(current),
             slot: Arc::new(Semaphore::new(1)),
             config,
             cleaner: None,
@@ -101,8 +116,8 @@ impl Shared {
     }
 }
 
-/// How long `stop` waits for a recognizer that is being rebuilt (it takes
-/// about 2 s; longer only when loading fails and is retried).
+/// How long `stop` waits for a recognizer that is being loaded or rebuilt
+/// (it takes about 2 s; longer only when loading fails and is retried).
 const RECOGNIZER_WAIT: Duration = Duration::from_secs(30);
 
 /// How a dictation ended without an error.
@@ -184,7 +199,8 @@ impl Session {
         let mut partials = Partials::default();
         let mut next_decode = Instant::now() + config.partial_interval;
         loop {
-            let want_decode = self.job.is_none() && self.transcript.next_job().is_some();
+            let want_decode = self.job.is_none()
+                && self.transcript.next_job().is_some_and(|job| config.live || job.settle_next.is_some());
             tokio::select! {
                 received = timeout(config.idle_timeout, socket.recv()) => {
                     let message = match received {
@@ -212,13 +228,15 @@ impl Session {
                     // (on the processor, past ~10 s of audio), and `stop`
                     // then nearly always waits for a decode in progress.
                     next_decode = next_decode.max(Instant::now() + Duration::from_secs_f64(self.transcript.last_ms / 1000.0));
-                    if let Some((stable, tentative)) = partials.update(words(&self.transcript.text())) {
-                        send(socket, &ServerMessage::Partial { stable, tentative }).await?;
+                    if config.live {
+                        if let Some((stable, tentative)) = partials.update(words(&self.transcript.text())) {
+                            send(socket, &ServerMessage::Partial { stable, tentative }).await?;
+                        }
                     }
                 }
                 _ = sleep_until(next_decode.into()), if want_decode => {
                     next_decode = Instant::now() + config.partial_interval;
-                    // No recognizer while it is being rebuilt: try again next time.
+                    // No recognizer while it is being loaded or rebuilt: try again next time.
                     if let (Some(job), Some(recognizer)) = (self.transcript.next_job(), self.shared.recognizer.now()) {
                         self.job = Some(self.spawn(recognizer, job));
                     }

@@ -51,6 +51,7 @@ async fn server(above_mb: u64, build_time: Duration) -> Setup {
     let state = Arc::new(AppState {
         shared: Arc::new(Shared::new(Arc::new(Named("first")), config).with_renew(Some(renew))),
         token: None,
+        activity: Default::default(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
