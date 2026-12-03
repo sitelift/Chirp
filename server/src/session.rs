@@ -8,7 +8,8 @@
 //! offline recognizer, so each decode starts from the beginning of the
 //! unsettled audio. At `stop` the remaining audio is decoded once more (or
 //! the last decode is reused when it already covered every sample), then
-//! the app's post-processing runs and `final` is sent.
+//! the app's post-processing and the cleanup step (when configured) run and
+//! `final` is sent.
 //!
 //! Long dictations are cut exactly where the app's final-transcript path
 //! cuts them (`asr::recording_chunks`: near a pause within each 90 s window,
@@ -19,6 +20,8 @@
 //! and no decode ever covers more than about 90 seconds.
 use crate::asr;
 use crate::engine::Recognizer;
+use crate::memory::{Current, Renew};
+use crate::normalizer::Cleaner;
 use crate::partial::{words, Partials};
 use crate::pipeline;
 use crate::protocol::{check_format, pcm_to_f32, ClientMessage, ServerMessage, SAMPLE_RATE};
@@ -65,18 +68,42 @@ impl Default for Config {
 /// did not change with the interval.
 pub const DEFAULT_PARTIAL_INTERVAL_MS: u64 = 300;
 
-/// What every session shares: the loaded recognizer and the one slot on it.
+/// What every session shares: the loaded recognizer and the one slot on
+/// it, the cleanup step when there is one, and when to rebuild the
+/// recognizer to give card memory back (`memory.rs`).
 pub struct Shared {
-    pub recognizer: Arc<dyn Recognizer>,
+    pub recognizer: Arc<Current>,
     pub slot: Arc<Semaphore>,
     pub config: Config,
+    pub cleaner: Option<Arc<Cleaner>>,
+    pub renew: Option<Arc<Renew>>,
 }
 
 impl Shared {
     pub fn new(recognizer: Arc<dyn Recognizer>, config: Config) -> Self {
-        Shared { recognizer, slot: Arc::new(Semaphore::new(1)), config }
+        Shared {
+            recognizer: Arc::new(Current::new(recognizer)),
+            slot: Arc::new(Semaphore::new(1)),
+            config,
+            cleaner: None,
+            renew: None,
+        }
+    }
+
+    pub fn with_cleaner(mut self, cleaner: Option<Arc<Cleaner>>) -> Self {
+        self.cleaner = cleaner;
+        self
+    }
+
+    pub fn with_renew(mut self, renew: Option<Renew>) -> Self {
+        self.renew = renew.map(Arc::new);
+        self
     }
 }
+
+/// How long `stop` waits for a recognizer that is being rebuilt (it takes
+/// about 2 s; longer only when loading fails and is retried).
+const RECOGNIZER_WAIT: Duration = Duration::from_secs(30);
 
 /// How a dictation ended without an error.
 enum End {
@@ -108,6 +135,10 @@ pub async fn run(mut socket: WebSocket, shared: Arc<Shared>) {
     // Free the card only when no decode of this dictation is still running.
     if let Some(job) = session.job.take() {
         let _ = job.await;
+    }
+    // Still holding the slot, so no other dictation holds the recognizer.
+    if let (Some(renew), Some(_)) = (&shared.renew, &session.permit) {
+        shared.recognizer.renew_if_needed(renew);
     }
     drop(session.permit.take());
 }
@@ -187,8 +218,9 @@ impl Session {
                 }
                 _ = sleep_until(next_decode.into()), if want_decode => {
                     next_decode = Instant::now() + config.partial_interval;
-                    if let Some(job) = self.transcript.next_job() {
-                        self.job = Some(self.spawn(job));
+                    // No recognizer while it is being rebuilt: try again next time.
+                    if let (Some(job), Some(recognizer)) = (self.transcript.next_job(), self.shared.recognizer.now()) {
+                        self.job = Some(self.spawn(recognizer, job));
                     }
                 }
             }
@@ -204,13 +236,14 @@ impl Session {
         }
         let mut final_decodes = 0;
         while let Some(job) = self.transcript.next_job() {
-            let handle = self.spawn(job);
+            let recognizer = self.shared.recognizer.wait(RECOGNIZER_WAIT).await?;
+            let handle = self.spawn(recognizer, job);
             self.transcript.apply(handle.await)?;
             final_decodes += 1;
         }
         let raw = self.transcript.text();
         let recognition_ms = crate::engine::ms(stopped);
-        let finished = pipeline::finish(&raw, &context);
+        let finished = pipeline::finish(&raw, &context, self.shared.cleaner.as_ref()).await;
         let t = &self.transcript;
         let audio_seconds = t.audio.len() as f64 / SAMPLE_RATE as f64;
         log::info!(
@@ -230,8 +263,7 @@ impl Session {
     }
 
     /// Decode on a blocking thread so the connection keeps reading audio.
-    fn spawn(&self, job: Job) -> JoinHandle<Done> {
-        let recognizer = self.shared.recognizer.clone();
+    fn spawn(&self, recognizer: Arc<dyn Recognizer>, job: Job) -> JoinHandle<Done> {
         let audio = self.transcript.audio[job.start..job.end].to_vec();
         tokio::task::spawn_blocking(move || {
             let start = Instant::now();

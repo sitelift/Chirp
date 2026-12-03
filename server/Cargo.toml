@@ -39,11 +39,13 @@ hound = "3.5"
 regex = "1"
 libloading = "0.8"
 # download-model: the app's pinned files (src-tauri/downloads.json).
-ureq = "2"
+ureq = { version = "2", features = ["json"] }
 sha2 = "0.10"
 bzip2 = "0.5"
 tar = "0.4"
 
 [dev-dependencies]
+# The fake chat-completions endpoint in tests/cleanup.rs.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "json"] }
 tokio-tungstenite = "0.28"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

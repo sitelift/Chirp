@@ -1,6 +1,6 @@
 # chirp-server on an NVIDIA graphics card (CUDA 12, cuDNN 9).
 #
-# Build from the repository root (the server compiles two of the app's files):
+# Build from the repository root (the server compiles three of the app's files):
 #   podman build -f server/Containerfile -t chirp-server .
 #
 # The model lives in a volume, not in the image (2.5 GB):
@@ -27,7 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends bzip2 && rm -rf
 
 WORKDIR /src
 COPY src-tauri/downloads.json src-tauri/
-COPY src-tauri/src/asr.rs src-tauri/src/cleanup.rs src-tauri/src/
+COPY src-tauri/src/asr.rs src-tauri/src/cleanup.rs src-tauri/src/router.rs src-tauri/src/
 COPY server/Cargo.toml server/Cargo.lock server/
 COPY server/src server/src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

@@ -1,5 +1,8 @@
 //! chirp-server: the command line. See docs/v2/SERVER.md.
-use chirp_server::engine::{self, LoadOptions};
+use chirp_server::engine::{self, LoadOptions, Requested};
+use chirp_server::memory::{self, Renew};
+use chirp_server::normalizer::{self, Cleaner};
+use chirp_server::protocol::{Context, Kind};
 use chirp_server::server::{self, AppState};
 use chirp_server::session::{self, Shared};
 use std::net::SocketAddr;
@@ -13,22 +16,38 @@ const USAGE: &str = "usage:
   chirp-server serve [--listen ADDR:PORT] [--token-file PATH] [MODEL OPTIONS]
                      [--partial-interval-ms N]  (default 300; shorter makes
                      more stable words wrong, see docs/v2/SERVER.md)
+                     [--rebuild-above-mb N]  (default 4096; 0: never)
+                     [CLEANUP OPTIONS]
   chirp-server transcribe <file.wav> [MODEL OPTIONS]
   chirp-server download-model [--models DIR] fp32|cpu
+  chirp-server clean --cleanup-url URL [--kind KIND] [--app CLASS] [CLEANUP OPTIONS]
 
 serve       Dictation over WebSocket at ws://ADDR:PORT/dictate (docs/v2/PROTOCOL.md).
             Listens on 127.0.0.1:8765 by default. Any address other than a
             loopback one needs --token-file: clients then send the file's token
             as `Authorization: Bearer <token>`. No TLS: put a reverse proxy in front.
+            On the graphics card, a dictation that leaves the recognizer holding more
+            than --rebuild-above-mb of card memory makes the server rebuild it in the
+            background, which gives the memory back (docs/v2/SERVER.md).
 transcribe  Print the text of a 16 kHz WAV file, as `final` would have it.
 download-model
             Fetch and hash-check a model: fp32 (graphics card) or cpu (int8).
+clean       Run the cleanup step on each line of standard input, as `final`
+            would for a dictation into KIND (terminal, chat, email, code, other;
+            default other), and print the decision, the time and the text.
 
 MODEL OPTIONS
   --provider auto|cuda|cpu  auto (default): the graphics card if CUDA loads, else the processor
   --models DIR              models root, laid out like the app's (default: $CHIRP_MODELS_DIR,
                             else $XDG_CONFIG_HOME/com.chirp.app/models)
   --model-dir DIR           one model directory instead of the one under --models
+
+CLEANUP OPTIONS (English only; without --cleanup-url there is no cleanup)
+  --cleanup-url URL         an OpenAI-compatible server running S1-mini by Superwhisper,
+                            such as llama.cpp's llama-server: http://127.0.0.1:8770
+  --cleanup-deadline-ms N   send the uncleaned text when cleanup takes longer (default 400)
+  --cleanup-model NAME      the model name sent in requests (default s1-mini;
+                            llama-server ignores it)
 
 Log detail: RUST_LOG=chirp_server=debug shows every decode.";
 
@@ -41,6 +60,7 @@ fn main() {
         Some("serve") => cmd_serve(args[1..].to_vec()),
         Some("transcribe") => cmd_transcribe(args[1..].to_vec()),
         Some("download-model") => cmd_download(args[1..].to_vec()),
+        Some("clean") => cmd_clean(args[1..].to_vec()),
         Some("-h" | "--help" | "help") => {
             println!("{USAGE}");
             Ok(())
@@ -76,6 +96,16 @@ fn load_options(args: &mut Vec<String>) -> Result<LoadOptions, String> {
     })
 }
 
+fn cleaner(args: &mut Vec<String>) -> Result<Option<Arc<Cleaner>>, String> {
+    let deadline = take_option(args, "--cleanup-deadline-ms")?
+        .map(|v| v.parse::<u64>().map_err(|_| format!("--cleanup-deadline-ms {v}: not a number")))
+        .transpose()?
+        .unwrap_or(normalizer::DEFAULT_DEADLINE_MS);
+    let model = take_option(args, "--cleanup-model")?.unwrap_or_else(|| "s1-mini".into());
+    let Some(url) = take_option(args, "--cleanup-url")? else { return Ok(None) };
+    Ok(Some(Arc::new(Cleaner::new(&url, &model, Duration::from_millis(deadline))?)))
+}
+
 fn no_more(args: &[String]) -> Result<(), String> {
     match args.first() {
         Some(extra) => Err(format!("unexpected argument {extra}\n\n{USAGE}")),
@@ -89,7 +119,12 @@ fn cmd_serve(mut args: Vec<String>) -> Result<(), String> {
     let interval = take_option(&mut args, "--partial-interval-ms")?
         .map(|v| v.parse::<u64>().map_err(|_| format!("--partial-interval-ms {v}: not a number")))
         .transpose()?;
+    let rebuild_above = take_option(&mut args, "--rebuild-above-mb")?
+        .map(|v| v.parse::<u64>().map_err(|_| format!("--rebuild-above-mb {v}: not a number")))
+        .transpose()?
+        .unwrap_or(memory::DEFAULT_REBUILD_ABOVE_MB);
     let opts = load_options(&mut args)?;
+    let cleaner = cleaner(&mut args)?;
     no_more(&args)?;
 
     let addr: SocketAddr = listen.parse().map_err(|e| format!("--listen {listen}: {e}"))?;
@@ -110,8 +145,26 @@ fn cmd_serve(mut args: Vec<String>) -> Result<(), String> {
         if token.is_some() { "token required" } else { "loopback, no token" },
         config.partial_interval.as_millis()
     );
+    if let Some(cleaner) = &cleaner {
+        cleaner.warm_up();
+    }
+    let renew = (loaded.provider == "cuda" && rebuild_above > 0).then(|| {
+        let opts = LoadOptions { provider: Requested::Cuda, models: opts.models.clone(), model_dir: Some(loaded.dir.clone()) };
+        if let Some(used) = memory::card_memory() {
+            log::info!("card memory: {} MB; the recognizer is rebuilt after a dictation that leaves more than {rebuild_above} MB", used >> 20);
+        }
+        Renew {
+            above_bytes: rebuild_above << 20,
+            build: Box::new(move || {
+                let loaded = engine::load(&opts)?;
+                log::info!("{}", loaded.describe());
+                Ok(Arc::new(loaded.recognizer) as Arc<dyn engine::Recognizer>)
+            }),
+            probe: Box::new(memory::card_memory),
+        }
+    });
     let state = Arc::new(AppState {
-        shared: Arc::new(Shared::new(Arc::new(loaded.recognizer), config)),
+        shared: Arc::new(Shared::new(Arc::new(loaded.recognizer), config).with_cleaner(cleaner).with_renew(renew)),
         token,
     });
 
@@ -160,4 +213,25 @@ fn cmd_download(mut args: Vec<String>) -> Result<(), String> {
     let models = models_root(&mut args)?;
     let [group] = args.as_slice() else { return Err(USAGE.to_string()) };
     chirp_server::download::download_model(&models, group).map(|_| ())
+}
+
+fn cmd_clean(mut args: Vec<String>) -> Result<(), String> {
+    let kind = take_option(&mut args, "--kind")?.unwrap_or_else(|| "other".into());
+    let kind: Kind = serde_json::from_value(serde_json::Value::String(kind)).map_err(|e| e.to_string())?;
+    let app = take_option(&mut args, "--app")?.unwrap_or_default();
+    let cleaner = cleaner(&mut args)?.ok_or("clean needs --cleanup-url")?;
+    no_more(&args)?;
+    let context = Context { app, title: String::new(), kind };
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
+    for line in std::io::stdin().lines() {
+        let raw = line.map_err(|e| e.to_string())?;
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let text = chirp_server::pipeline::spoken(&raw);
+        let decision = normalizer::decide(&text, &context);
+        let outcome = runtime.block_on(cleaner.finish(&text, &context));
+        println!("in:  {text}\nout: {}\n     {decision:?}, {} ms\n", outcome.text, outcome.cleanup_ms);
+    }
+    Ok(())
 }

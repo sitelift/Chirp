@@ -1,20 +1,25 @@
 //! What happens to the recognizer's words before they are sent as `final`.
 use crate::cleanup;
+use crate::normalizer::{Cleaner, Outcome};
 use crate::protocol::Context;
+use std::sync::Arc;
 
-pub struct Finished {
-    pub text: String,
-    /// Time spent in the language-model cleanup step; 0 while there is none.
-    pub cleanup_ms: u64,
+/// The deterministic steps after recognition, in the app's order: spoken
+/// commands ("comma", "new line", ...), the app's own pass.
+pub fn spoken(raw: &str) -> String {
+    cleanup::spoken_text(&[raw.to_string()])
 }
 
-/// The steps after recognition, in the app's order. Today only spoken
-/// commands ("comma", "new line", ...), the app's deterministic pass. A
-/// language-model cleanup step belongs after it: it gets the deterministic
-/// text and `context`, is timed into `cleanup_ms`, and falls back to the
-/// deterministic text on any error.
-pub fn finish(raw: &str, _context: &Context) -> Finished {
-    Finished { text: cleanup::spoken_text(&[raw.to_string()]), cleanup_ms: 0 }
+/// All steps after recognition: spoken commands, then the language-model
+/// cleanup when one is configured (`normalizer.rs`). The cleanup gets the
+/// deterministic text and `context`, is timed into `cleanup_ms`, and falls
+/// back to the deterministic text when it is skipped, late or unusable.
+pub async fn finish(raw: &str, context: &Context, cleaner: Option<&Arc<Cleaner>>) -> Outcome {
+    let text = spoken(raw);
+    match cleaner {
+        Some(cleaner) => cleaner.finish(&text, context).await,
+        None => Outcome { text, cleanup_ms: 0 },
+    }
 }
 
 /// Compile the spoken-command patterns before the first dictation.

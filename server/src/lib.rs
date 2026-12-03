@@ -1,7 +1,8 @@
 //! chirp-server: Chirp's speech recognizer as a dictation server.
 //!
-//! The recognizer and the spoken-commands pass are the app's own files,
-//! compiled here by path, so there is one recognizer, not two. See
+//! The recognizer, the spoken-commands pass and the router that decides
+//! when text goes to a cleanup model are the app's own files, compiled here
+//! by path, so there is one of each, not two. See
 //! docs/v2/SERVER.md and docs/v2/PROTOCOL.md.
 
 // Some helpers in these files are used only by the app.
@@ -11,9 +12,13 @@ mod asr;
 #[allow(dead_code)]
 #[path = "../../src-tauri/src/cleanup.rs"]
 mod cleanup;
+#[path = "../../src-tauri/src/router.rs"]
+mod router;
 
 pub mod download;
 pub mod engine;
+pub mod memory;
+pub mod normalizer;
 pub mod partial;
 pub mod pipeline;
 pub mod protocol;
@@ -24,5 +29,5 @@ pub mod session;
 /// recognition, then the post-processing a dictation gets.
 pub fn transcribe_recording(recognizer: &engine::Sherpa, audio: &[f32]) -> Result<String, String> {
     let raw = engine::recognize_recording(recognizer, audio)?;
-    Ok(pipeline::finish(&raw, &protocol::Context::default()).text)
+    Ok(pipeline::spoken(&raw))
 }

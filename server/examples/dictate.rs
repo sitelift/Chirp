@@ -3,7 +3,10 @@
 //!
 //!   cargo run --release --example dictate -- [--url ws://127.0.0.1:8765/dictate]
 //!       [--token-file PATH] [--frame-ms 20] [--json] [--trace] [--timings MODEL_DIR]
-//!       clip.wav [clip2.wav ...]
+//!       [--kind terminal|chat|email|code|other] [--app CLASS] clip.wav [clip2.wav ...]
+//!
+//! `--kind` and `--app` are the start message's `context` (default `other`,
+//! `dictate`): they decide the server's cleanup step, when it has one.
 //!
 //! `--trace` prints every partial with its arrival time. `--tail-ms N` sends
 //! a random 0 to N ms of silence after the clip before `stop`, as a key
@@ -41,11 +44,13 @@ struct Options {
     trace: bool,
     tail_ms: u64,
     timings: Option<sherpa_onnx::OfflineRecognizer>,
+    kind: String,
+    app: String,
     files: Vec<PathBuf>,
 }
 
 fn options() -> Result<Options, String> {
-    let mut o = Options { url: "ws://127.0.0.1:8765/dictate".into(), token: None, frame_ms: 20, json: false, trace: false, tail_ms: 0, timings: None, files: vec![] };
+    let mut o = Options { url: "ws://127.0.0.1:8765/dictate".into(), token: None, frame_ms: 20, json: false, trace: false, tail_ms: 0, timings: None, kind: "other".into(), app: "dictate".into(), files: vec![] };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -59,6 +64,8 @@ fn options() -> Result<Options, String> {
             "--trace" => o.trace = true,
             "--tail-ms" => o.tail_ms = args.next().and_then(|v| v.parse().ok()).ok_or("--tail-ms needs a number")?,
             "--timings" => o.timings = Some(timing_recognizer(&args.next().ok_or("--timings needs a model directory")?)?),
+            "--kind" => o.kind = args.next().ok_or("--kind needs a value")?,
+            "--app" => o.app = args.next().ok_or("--app needs a value")?,
             _ => o.files.push(PathBuf::from(a)),
         }
     }
@@ -112,7 +119,9 @@ async fn dictate(o: &Options, file: &Path) -> Result<Report, String> {
         .await
         .map_err(|e| format!("connect {}: {e}", o.url))?;
     let (mut tx, mut rx) = ws.split();
-    let start = r#"{"type":"start","sample_rate":16000,"format":"s16le","channels":1,"context":{"app":"dictate","title":"measurement","kind":"other"}}"#;
+    let start = serde_json::json!({"type": "start", "sample_rate": 16000, "format": "s16le", "channels": 1,
+        "context": {"app": o.app, "title": "measurement", "kind": o.kind}})
+    .to_string();
     tx.send(Message::Text(start.into())).await.map_err(|e| e.to_string())?;
     match rx.next().await {
         Some(Ok(Message::Text(t))) if t.contains(r#""ready""#) => {}
@@ -203,6 +212,7 @@ async fn dictate(o: &Options, file: &Path) -> Result<Report, String> {
         "ready_ms": ready_ms.round(),
         "stop_to_final_ms": stop_to_final_ms.round(),
         "recognition_ms": value["recognition_ms"],
+        "cleanup_ms": value["cleanup_ms"],
         "partials": partials,
         "tentative_delay_ms": { "median": pct(&tentative_delays, 0.5), "p90": pct(&tentative_delays, 0.9) },
         "stable_delay_ms": { "median": pct(&stable_delays, 0.5), "p90": pct(&stable_delays, 0.9) },
@@ -212,10 +222,11 @@ async fn dictate(o: &Options, file: &Path) -> Result<Report, String> {
         "text": text,
     });
     let text = format!(
-        "{name}: {seconds:.1} s audio | ready {ready_ms:.0} ms | stop->final {stop_to_final_ms:.0} ms (server {} ms) | \
+        "{name}: {seconds:.1} s audio | ready {ready_ms:.0} ms | stop->final {stop_to_final_ms:.0} ms (server: recognition {} ms, cleanup {} ms) | \
          {partials} partials | word delay tentative {:.0}/{:.0} ms, stable {:.0}/{:.0} ms (median/p90, {timing}) | \
          errors {}\n  {text}",
         value["recognition_ms"],
+        value["cleanup_ms"],
         pct(&tentative_delays, 0.5),
         pct(&tentative_delays, 0.9),
         pct(&stable_delays, 0.5),
