@@ -4,14 +4,15 @@
 #   podman build -f server/Containerfile -t chirp-server .
 #
 # The model lives in a volume, not in the image (2.5 GB):
-#   podman run --rm --device nvidia.com/gpu=all -v chirp-models:/models chirp-server download-model fp32
+#   podman run --rm -v chirp-models:/models chirp-server download-model fp32
 #
 # Serve; the token file is required because the server listens beyond loopback
 # inside the container. Publish the port on loopback and put a TLS proxy in front:
 #   podman run -d --name chirp --device nvidia.com/gpu=all -v chirp-models:/models \
 #     -v /path/to/token:/run/secrets/chirp-token:ro -p 127.0.0.1:8765:8765 chirp-server
 #
-# See docs/v2/SERVER.md.
+# The server runs as uid and gid 10001; a bind-mounted model directory must
+# be readable by them (and writable for download-model). See docs/v2/SERVER.md.
 
 FROM docker.io/library/rust:1-slim-bookworm AS build
 
@@ -42,7 +43,8 @@ COPY --from=build /sherpa/lib/libsherpa-onnx-c-api.so /sherpa/lib/libonnxruntime
     /sherpa/lib/libonnxruntime_providers_shared.so /sherpa/lib/libonnxruntime_providers_cuda.so \
     /usr/local/lib/chirp/
 RUN echo /usr/local/lib/chirp > /etc/ld.so.conf.d/chirp.conf && ldconfig \
-    && useradd --system --uid 10001 --home-dir /models --no-create-home chirp \
+    && groupadd --system --gid 10001 chirp \
+    && useradd --system --uid 10001 --gid 10001 --home-dir /models --no-create-home chirp \
     && mkdir /models && chown chirp:chirp /models
 COPY --from=build /chirp-server /usr/local/bin/chirp-server
 
