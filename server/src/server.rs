@@ -68,7 +68,14 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 async fn dictate(State(state): State<Arc<AppState>>, headers: HeaderMap, upgrade: WebSocketUpgrade) -> Response {
+    let accepted = Instant::now();
     let open = state.activity.enter();
+    // Who is dictating, for the timing log: the proxy in front names the client.
+    let peer = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(',').next().unwrap_or(v).trim().to_string())
+        .unwrap_or_else(|| "direct".into());
     if let Some(token) = &state.token {
         if !authorized(&headers, token) {
             return (StatusCode::UNAUTHORIZED, "Missing or wrong token.\n").into_response();
@@ -80,7 +87,7 @@ async fn dictate(State(state): State<Arc<AppState>>, headers: HeaderMap, upgrade
     let max = shared.config.max_message_bytes * 2;
     upgrade.max_message_size(max).max_frame_size(max).on_upgrade(move |socket| async move {
         let _open = open;
-        session::run(socket, shared).await
+        session::run(socket, shared, peer, accepted).await
     })
 }
 

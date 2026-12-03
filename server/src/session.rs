@@ -130,8 +130,14 @@ enum End {
 }
 
 /// Run one dictation on an upgraded connection.
-pub async fn run(mut socket: WebSocket, shared: Arc<Shared>) {
-    let mut session = Session { shared: shared.clone(), permit: None, job: None, transcript: Transcript::default() };
+pub async fn run(mut socket: WebSocket, shared: Arc<Shared>, peer: String, accepted: Instant) {
+    let mut session = Session {
+        shared: shared.clone(),
+        permit: None,
+        job: None,
+        transcript: Transcript::default(),
+        timing: Timing::new(accepted),
+    };
     let end = session.dictate(&mut socket).await;
     let reply = match end {
         Ok(End::Final(message)) => Some(message),
@@ -142,8 +148,13 @@ pub async fn run(mut socket: WebSocket, shared: Arc<Shared>) {
             Some(ServerMessage::error(message))
         }
     };
+    let is_final = matches!(reply, Some(ServerMessage::Final { .. }));
     if let Some(reply) = reply {
         let _ = socket.send(Message::Text(reply.to_json().into())).await;
+    }
+    if is_final {
+        session.timing.sent = Some(Instant::now());
+        log::info!("timing: {}", session.timing.line(&peer, &session.transcript));
     }
     let _ = socket.send(Message::Close(Some(CloseFrame { code: close_code::NORMAL, reason: "".into() }))).await;
     drop(socket);
@@ -163,6 +174,61 @@ struct Session {
     permit: Option<OwnedSemaphorePermit>,
     job: Option<JoinHandle<Done>>,
     transcript: Transcript,
+    timing: Timing,
+}
+
+/// When each step of one dictation happened, for the `timing:` log line.
+/// The server's side only: the network adds the client's connection time
+/// before `start` and one trip each way for `stop` and `final`.
+struct Timing {
+    accepted: Instant,
+    start: Option<Instant>,
+    ready: Option<Instant>,
+    first_audio: Option<Instant>,
+    last_audio: Option<Instant>,
+    stop: Option<Instant>,
+    recognized: Option<Instant>,
+    cleaned: Option<Instant>,
+    sent: Option<Instant>,
+}
+
+impl Timing {
+    fn new(accepted: Instant) -> Self {
+        Timing {
+            accepted,
+            start: None,
+            ready: None,
+            first_audio: None,
+            last_audio: None,
+            stop: None,
+            recognized: None,
+            cleaned: None,
+            sent: None,
+        }
+    }
+
+    fn line(&self, peer: &str, t: &Transcript) -> String {
+        let ms = |a: Option<Instant>, b: Option<Instant>| match (a, b) {
+            (Some(a), Some(b)) => format!("{:.0}", b.saturating_duration_since(a).as_secs_f64() * 1000.0),
+            _ => "-".into(),
+        };
+        let at = Some(self.accepted);
+        format!(
+            "from {peer}, {:.2} s audio | connect→start {} ms, start→ready {} ms, ready→first audio {} ms, \
+             audio streamed {} ms, last audio→stop {} ms | stop→recognized {} ms, recognized→cleaned {} ms, \
+             cleaned→sent {} ms | stop→sent {} ms",
+            t.audio.len() as f64 / SAMPLE_RATE as f64,
+            ms(at, self.start),
+            ms(self.start, self.ready),
+            ms(self.ready, self.first_audio),
+            ms(self.first_audio, self.last_audio),
+            ms(self.last_audio, self.stop),
+            ms(self.stop, self.recognized),
+            ms(self.recognized, self.cleaned),
+            ms(self.cleaned, self.sent),
+            ms(self.stop, self.sent),
+        )
+    }
 }
 
 impl Session {
@@ -175,6 +241,7 @@ impl Session {
             Ok(None | Some(Err(_))) => return Ok(End::Gone),
             Ok(Some(Ok(message))) => message,
         };
+        self.timing.start = Some(Instant::now());
         let context = match first {
             Message::Text(text) => match serde_json::from_str::<ClientMessage>(&text) {
                 Ok(ClientMessage::Start { sample_rate, format, channels, context }) => {
@@ -194,6 +261,7 @@ impl Session {
         }
         send(socket, &ServerMessage::Ready).await?;
         let began = Instant::now();
+        self.timing.ready = Some(began);
 
         // 3. Audio, with live decodes, until stop or cancel.
         let mut partials = Partials::default();
@@ -209,7 +277,12 @@ impl Session {
                         Ok(Some(Ok(message))) => message,
                     };
                     match message {
-                        Message::Binary(bytes) => self.transcript.append(&bytes, &config)?,
+                        Message::Binary(bytes) => {
+                            let now = Instant::now();
+                            self.timing.first_audio.get_or_insert(now);
+                            self.timing.last_audio = Some(now);
+                            self.transcript.append(&bytes, &config)?
+                        }
                         Message::Text(text) => match serde_json::from_str::<ClientMessage>(&text) {
                             Ok(ClientMessage::Stop) => break,
                             Ok(ClientMessage::Cancel) => return Ok(End::Cancelled),
@@ -246,6 +319,7 @@ impl Session {
 
         // 4. Stop: finish decoding everything, then post-process.
         let stopped = Instant::now();
+        self.timing.stop = Some(stopped);
         let mut waited_ms = 0.0;
         if let Some(job) = self.job.take() {
             let t = Instant::now();
@@ -261,7 +335,9 @@ impl Session {
         }
         let raw = self.transcript.text();
         let recognition_ms = crate::engine::ms(stopped);
+        self.timing.recognized = Some(Instant::now());
         let finished = pipeline::finish(&raw, &context, self.shared.cleaner.as_ref()).await;
+        self.timing.cleaned = Some(Instant::now());
         let t = &self.transcript;
         let audio_seconds = t.audio.len() as f64 / SAMPLE_RATE as f64;
         log::info!(
