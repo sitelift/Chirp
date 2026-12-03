@@ -212,7 +212,7 @@ pub fn transcribe_recording(
 /// Keep ordinary dictations together. For longer recordings, cut near a quiet
 /// point within the middle half of a 90s window, retaining a second of overlap.
 /// No samples are classified as dispensable silence: every gap is decoded.
-fn recording_chunks(audio: &[f32]) -> Vec<&[f32]> {
+pub(crate) fn recording_chunks(audio: &[f32]) -> Vec<&[f32]> {
     const MAX: usize = 90 * 16000;
     const OVERLAP: usize = 16000;
     let mut chunks = Vec::new();

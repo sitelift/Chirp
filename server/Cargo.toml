@@ -1,23 +1,27 @@
 [package]
 name = "chirp-server"
-version = "0.1.0"
-description = "Chirp's speech recognizer as a headless program (spike)"
+version = "0.2.0"
+description = "Chirp's speech recognizer as a dictation server"
 license = "MIT"
 edition = "2021"
 publish = false
 
 # Not part of the desktop app's build: this package compiles the app's
 # portable recognizer files (src-tauri/src/asr.rs, cleanup.rs) by path and
-# needs neither Tauri nor any Windows API.
+# needs neither Tauri nor any Windows API. See docs/v2/SERVER.md.
+
+[lib]
+name = "chirp_server"
+path = "src/lib.rs"
 
 [[bin]]
 name = "chirp-server"
 path = "src/main.rs"
 
 [features]
-# Static sherpa-onnx (CPU) by default: one binary, no shared libraries.
-# A CUDA build links a GPU sherpa-onnx shared library instead; see
-# docs/v2/SERVER.md.
+# Static sherpa-onnx (CPU only) by default: one binary, no shared libraries.
+# The graphics card build links sherpa-onnx's CUDA shared libraries instead:
+# --no-default-features --features shared, with SHERPA_ONNX_LIB_DIR set.
 default = ["static"]
 static = ["sherpa-onnx/static"]
 shared = ["sherpa-onnx/shared"]
@@ -25,8 +29,21 @@ shared = ["sherpa-onnx/shared"]
 [dependencies]
 # Same version as the app (src-tauri/Cargo.toml).
 sherpa-onnx = { version = "=1.12.36", default-features = false }
-hound = "3.5"
-log = "0.4"
-regex = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
-tiny_http = "0.12"
+log = "0.4"
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+hound = "3.5"
+regex = "1"
+libloading = "0.8"
+# download-model: the app's pinned files (src-tauri/downloads.json).
+ureq = "2"
+sha2 = "0.10"
+bzip2 = "0.5"
+tar = "0.4"
+
+[dev-dependencies]
+tokio-tungstenite = "0.28"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
