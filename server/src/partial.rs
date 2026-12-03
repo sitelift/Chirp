@@ -9,12 +9,16 @@
 //! the start (a plain common prefix) stalls: when one early word flips
 //! between decodes ("They" / "The", "said." / "said,"), nothing after it can
 //! ever become stable. On 47 LibriSpeech clips decoded every 300 ms, the
-//! plain prefix left 31% of the words stable before the end; this rule
-//! leaves all but the last few. See docs/v2/SERVER.md.
+//! plain prefix left 31% of the words stable before the end. So each decode
+//! is first aligned with the stable words (by their last few words, allowing
+//! changed, merged or split words), and only what follows them is compared.
+//! See docs/v2/SERVER.md.
 
-/// How many consecutive decodes must agree on a word. Three decodes changed
-/// a third fewer stable words afterwards, for 0.3 s more delay.
+/// How many consecutive decodes must agree on a word. On the same clips,
+/// three changed half as many stable words afterwards, for 0.3 s more delay.
 const AGREEING_DECODES: usize = 2;
+/// How many of the last stable words are used to find where they end in a decode.
+const ALIGN_WORDS: usize = 6;
 
 #[derive(Default)]
 pub struct Partials {
@@ -31,24 +35,22 @@ impl Partials {
         if self.recent.len() > AGREEING_DECODES {
             self.recent.remove(0);
         }
-        let n = self.stable.len();
-        // The decodes must still line up with the stable words: at least as
-        // long, with the last stable word in the same place (case and
-        // punctuation aside). A decode that merged or split words before
-        // that point is not used to extend.
-        let lines_up = |words: &Vec<String>| {
-            words.len() >= n && (n == 0 || same_word(&words[n - 1], &self.stable[n - 1]))
-        };
-        if self.recent.len() == AGREEING_DECODES && self.recent.iter().all(lines_up) {
-            let newest = self.recent.last().unwrap();
-            let agreed = (n..newest.len())
-                .take_while(|&i| self.recent.iter().all(|d| d.get(i) == Some(&newest[i])))
-                .count();
-            self.stable.extend_from_slice(&newest[n..n + agreed]);
+        if self.recent.len() == AGREEING_DECODES {
+            let starts: Option<Vec<usize>> = self.recent.iter().map(|d| continuation(&self.stable, d)).collect();
+            if let Some(starts) = starts {
+                let (newest, from) = (self.recent.last().unwrap(), *starts.last().unwrap());
+                let agreed = (0..)
+                    .take_while(|&i| {
+                        newest.get(from + i).is_some()
+                            && self.recent.iter().zip(&starts).all(|(d, &s)| d.get(s + i) == newest.get(from + i))
+                    })
+                    .count();
+                self.stable.extend_from_slice(&newest[from..from + agreed]);
+            }
         }
         let newest = self.recent.last().unwrap();
-        let tentative = newest.get(self.stable.len()..).unwrap_or_default().join(" ");
-        let now = (self.stable.join(" "), tentative);
+        let from = continuation(&self.stable, newest).unwrap_or(self.stable.len().min(newest.len()));
+        let now = (self.stable.join(" "), newest[from..].join(" "));
         if self.sent.as_ref() == Some(&now) {
             return None;
         }
@@ -57,9 +59,44 @@ impl Partials {
     }
 }
 
-fn same_word(a: &str, b: &str) -> bool {
-    let key = |w: &str| w.chars().filter(|c| c.is_alphanumeric() || *c == '\'').flat_map(char::to_lowercase).collect::<String>();
-    key(a) == key(b)
+/// Where the stable words end in `decode`: the prefix length, within three
+/// words of the stable length, whose last words best match the last stable
+/// words (case and punctuation aside; ties go to the same length). Always
+/// the best match, however poor: a stable word the recognizer later
+/// changed must not stop the words after it from settling. None only when
+/// the decode is too short to reach the stable words.
+fn continuation(stable: &[String], decode: &[String]) -> Option<usize> {
+    let n = stable.len();
+    if n == 0 {
+        return Some(0);
+    }
+    let k = n.min(ALIGN_WORDS);
+    let tail: Vec<String> = stable[n - k..].iter().map(|w| key(w)).collect();
+    (n.saturating_sub(3)..=(n + 3).min(decode.len()))
+        .map(|p| {
+            let window: Vec<String> = decode[p.saturating_sub(k)..p].iter().map(|w| key(w)).collect();
+            ((edit_distance(&tail, &window), p.abs_diff(n)), p)
+        })
+        .min()
+        .map(|(_, p)| p)
+}
+
+fn key(word: &str) -> String {
+    word.chars().filter(|c| c.is_alphanumeric() || *c == '\'').flat_map(char::to_lowercase).collect()
+}
+
+fn edit_distance(a: &[String], b: &[String]) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut diagonal = row[0];
+        row[0] = i;
+        for j in 1..=b.len() {
+            let above = row[j];
+            row[j] = (diagonal + usize::from(a[i - 1] != b[j - 1])).min(above + 1).min(row[j - 1] + 1);
+            diagonal = above;
+        }
+    }
+    row[b.len()]
 }
 
 pub fn words(text: &str) -> Vec<String> {
@@ -130,15 +167,32 @@ mod tests {
     }
 
     #[test]
-    fn decodes_that_no_longer_line_up_settle_nothing() {
+    fn merged_words_before_the_new_ones_still_line_up() {
         let mut p = Partials::default();
-        step(&mut p, "every one came");
-        step(&mut p, "every one came");
-        // Merged words shift the positions after them: nothing is settled
-        // until two decodes line up with the stable words again.
-        assert_eq!(step(&mut p, "everyone came here now"), Some(("every one came".into(), "now".into())));
-        assert_eq!(step(&mut p, "everyone came here now"), None);
-        step(&mut p, "every one came here now");
-        assert_eq!(step(&mut p, "every one came here now too"), Some(("every one came here now".into(), "too".into())));
+        step(&mut p, "I think every one came");
+        step(&mut p, "I think every one came");
+        // "every one" became "everyone": the stable words keep their spelling,
+        // and the words after them still settle.
+        assert_eq!(step(&mut p, "I think everyone came here now"), Some(("I think every one came".into(), "here now".into())));
+        assert_eq!(step(&mut p, "I think everyone came here now"), Some(("I think every one came here now".into(), "".into())));
+    }
+
+    #[test]
+    fn wrong_stable_words_do_not_stall_the_rest() {
+        // Seen at a 150 ms interval: near-identical early decodes agreed on
+        // wrong words. Later decodes no longer resemble them, but the words
+        // after them still settle.
+        let mut p = Partials::default();
+        step(&mut p, "From the respect of her on her sides to the to");
+        step(&mut p, "From the respect of her on her sides to the to");
+        let decode = "from the respect paid her on all sides she seemed like a queen";
+        assert_eq!(
+            step(&mut p, decode),
+            Some(("From the respect of her on her sides to the to".into(), "a queen".into()))
+        );
+        let (stable, tentative) = step(&mut p, &format!("{decode}, and")).unwrap();
+        // "queen" became "queen,": not the same word, so it stays tentative.
+        assert_eq!(stable, "From the respect of her on her sides to the to a");
+        assert_eq!(tentative, "queen, and");
     }
 }

@@ -98,7 +98,10 @@ async fn dictate(o: &Options, file: &Path) -> Result<Report, String> {
     if let Some(token) = &o.token {
         request.headers_mut().insert("Authorization", format!("Bearer {token}").parse().unwrap());
     }
-    let (ws, _) = tokio_tungstenite::connect_async(request).await.map_err(|e| format!("connect {}: {e}", o.url))?;
+    // No Nagle delay on the small messages (true = TCP_NODELAY).
+    let (ws, _) = tokio_tungstenite::connect_async_with_config(request, None, true)
+        .await
+        .map_err(|e| format!("connect {}: {e}", o.url))?;
     let (mut tx, mut rx) = ws.split();
     let start = r#"{"type":"start","sample_rate":16000,"format":"s16le","channels":1,"context":{"app":"dictate","title":"measurement","kind":"other"}}"#;
     tx.send(Message::Text(start.into())).await.map_err(|e| e.to_string())?;

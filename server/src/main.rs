@@ -11,7 +11,8 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:8765";
 
 const USAGE: &str = "usage:
   chirp-server serve [--listen ADDR:PORT] [--token-file PATH] [MODEL OPTIONS]
-                     [--partial-interval-ms N]
+                     [--partial-interval-ms N]  (default 300; shorter makes
+                     more stable words wrong, see docs/v2/SERVER.md)
   chirp-server transcribe <file.wav> [MODEL OPTIONS]
   chirp-server download-model [--models DIR] fp32|cpu
 
@@ -116,7 +117,14 @@ fn cmd_serve(mut args: Vec<String>) -> Result<(), String> {
 
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
+        use axum::serve::ListenerExt;
+        // Send each message at once: partials and final are small, and Nagle's
+        // algorithm can hold one back until the previous one is acknowledged.
+        let listener = tokio::net::TcpListener::from_std(listener)
+            .map_err(|e| e.to_string())?
+            .tap_io(|tcp| {
+                let _ = tcp.set_nodelay(true);
+            });
         axum::serve(listener, server::router(state))
             .with_graceful_shutdown(shutdown())
             .await

@@ -57,7 +57,10 @@ impl Default for Config {
     }
 }
 
-/// Chosen from measurements on an RTX 4080 SUPER; see docs/v2/SERVER.md.
+/// Measured on an RTX 4080 SUPER (docs/v2/SERVER.md): `stable` compares
+/// consecutive decodes, and decodes 150 ms apart agreed on wrong words
+/// about three times as often as decodes 300 ms apart, while stop-to-final
+/// did not change with the interval.
 pub const DEFAULT_PARTIAL_INTERVAL_MS: u64 = 300;
 
 /// What every session shares: the loaded recognizer and the one slot on it.

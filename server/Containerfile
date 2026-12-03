@@ -1,0 +1,53 @@
+# chirp-server on an NVIDIA graphics card (CUDA 12, cuDNN 9).
+#
+# Build from the repository root (the server compiles two of the app's files):
+#   podman build -f server/Containerfile -t chirp-server .
+#
+# The model lives in a volume, not in the image (2.5 GB):
+#   podman run --rm --device nvidia.com/gpu=all -v chirp-models:/models chirp-server download-model fp32
+#
+# Serve; the token file is required because the server listens beyond loopback
+# inside the container. Publish the port on loopback and put a TLS proxy in front:
+#   podman run -d --name chirp --device nvidia.com/gpu=all -v chirp-models:/models \
+#     -v /path/to/token:/run/secrets/chirp-token:ro -p 127.0.0.1:8765:8765 chirp-server
+#
+# See docs/v2/SERVER.md.
+
+FROM docker.io/library/rust:1-slim-bookworm AS build
+
+# sherpa-onnx's CUDA 12 / cuDNN 9 build for Linux: its C API and onnxruntime
+# with the CUDA provider, as shared libraries. Same version as the app.
+ADD --checksum=sha256:4d9a91bdf066a34224a8f60dd53e3f245bd721fa701ef2ddc01a4267144a5ae8 \
+    https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.12.36/sherpa-onnx-v1.12.36-cuda-12.x-cudnn-9.x-linux-x64-gpu.tar.bz2 \
+    /tmp/sherpa-onnx.tar.bz2
+RUN apt-get update && apt-get install -y --no-install-recommends bzip2 && rm -rf /var/lib/apt/lists/* \
+    && mkdir /sherpa && tar -xjf /tmp/sherpa-onnx.tar.bz2 -C /sherpa --strip-components=1 \
+    && rm /tmp/sherpa-onnx.tar.bz2
+
+WORKDIR /src
+COPY src-tauri/downloads.json src-tauri/
+COPY src-tauri/src/asr.rs src-tauri/src/cleanup.rs src-tauri/src/
+COPY server/Cargo.toml server/Cargo.lock server/
+COPY server/src server/src
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/server/target \
+    cd server \
+    && SHERPA_ONNX_LIB_DIR=/sherpa/lib cargo build --release --locked \
+       --no-default-features --features shared --bin chirp-server \
+    && cp target/release/chirp-server /chirp-server
+
+FROM docker.io/nvidia/cuda:12.9.1-cudnn-runtime-ubuntu24.04
+
+COPY --from=build /sherpa/lib/libsherpa-onnx-c-api.so /sherpa/lib/libonnxruntime.so \
+    /sherpa/lib/libonnxruntime_providers_shared.so /sherpa/lib/libonnxruntime_providers_cuda.so \
+    /usr/local/lib/chirp/
+RUN echo /usr/local/lib/chirp > /etc/ld.so.conf.d/chirp.conf && ldconfig \
+    && useradd --system --uid 10001 --home-dir /models --no-create-home chirp \
+    && mkdir /models && chown chirp:chirp /models
+COPY --from=build /chirp-server /usr/local/bin/chirp-server
+
+USER chirp
+ENV CHIRP_MODELS_DIR=/models
+EXPOSE 8765
+ENTRYPOINT ["chirp-server"]
+CMD ["serve", "--listen", "0.0.0.0:8765", "--token-file", "/run/secrets/chirp-token"]
