@@ -1,5 +1,5 @@
 //! One dictation, from `start` to the final text pasted: record at once and
-//! buffer, connect and send `start`, wait for `ready` (2 s), stream the
+//! buffer, connect and send `start`, wait for `ready` (5 s), stream the
 //! buffered then live audio, send `stop` on release, wait for `final`
 //! (10 s), paste. Every way it can end prints a state the shell can show,
 //! and it always ends in `idle`.
@@ -18,7 +18,10 @@ use tokio::time::{sleep_until, timeout};
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-pub const READY_TIMEOUT: Duration = Duration::from_secs(2);
+/// A running server answers within milliseconds. One that is started for the
+/// connection (systemd socket activation) answers once its process is up,
+/// which took 0.15 s when measured; 5 s leaves room for a busy machine.
+pub const READY_TIMEOUT: Duration = Duration::from_secs(5);
 pub const FINAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// After release, how long pw-record may take to flush its last audio.
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(300);

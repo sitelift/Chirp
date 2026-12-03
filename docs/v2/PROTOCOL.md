@@ -57,7 +57,7 @@ without breaking older peers.
 
 ## Timeouts (client side)
 
-- No `ready` within 2 s of starting: the dictation fails ("The server
+- No `ready` within 5 s of starting: the dictation fails ("The server
   doesn't answer.").
 - No `final` within 10 s of `stop`: the dictation fails ("The server took too
   long to answer.").

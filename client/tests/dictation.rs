@@ -257,16 +257,16 @@ async fn server_unreachable() {
 }
 
 #[tokio::test]
-async fn slow_ready_times_out_after_two_seconds() {
-    let server = mock::spawn("127.0.0.1:0", Behavior { ready_delay: Duration::from_secs(5), ..Default::default() }).await;
-    let mut h = harness(config(&server.url, 5.0));
+async fn slow_ready_times_out_after_five_seconds() {
+    let server = mock::spawn("127.0.0.1:0", Behavior { ready_delay: Duration::from_secs(9), ..Default::default() }).await;
+    let mut h = harness(config(&server.url, 9.0));
     h.expect_state(State::Idle).await;
     let t = Instant::now();
     h.send(Command::Start).await;
     h.expect_state(State::Connecting).await;
     h.expect_error(session::NO_ANSWER).await;
     let waited = t.elapsed();
-    assert!(waited >= Duration::from_millis(1950) && waited < Duration::from_millis(2500), "{waited:?}");
+    assert!(waited >= Duration::from_millis(4950) && waited < Duration::from_millis(5500), "{waited:?}");
     h.expect_state(State::Idle).await;
 }
 
@@ -287,7 +287,7 @@ async fn no_final_times_out() {
     assert!(t.elapsed() >= Duration::from_millis(450) && t.elapsed() < Duration::from_millis(900), "{:?}", t.elapsed());
     h.expect_state(State::Idle).await;
     assert_eq!(session::FINAL_TIMEOUT, Duration::from_secs(10));
-    assert_eq!(session::READY_TIMEOUT, Duration::from_secs(2));
+    assert_eq!(session::READY_TIMEOUT, Duration::from_secs(5));
 }
 
 #[tokio::test]

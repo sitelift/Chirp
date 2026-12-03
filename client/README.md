@@ -91,7 +91,7 @@ stop
   (`release_to_pasted` is `null` when nothing was pasted). Then `done`, then
   `idle`.
 
-Timeouts: no `ready` within 2 s of `start`, or no `final` within 10 s of
+Timeouts: no `ready` within 5 s of `start`, or no `final` within 10 s of
 `stop`, ends the dictation with an `error`.
 
 ## How it works
