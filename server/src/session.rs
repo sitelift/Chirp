@@ -2,7 +2,9 @@
 //!
 //! Audio is decoded while it arrives: every `partial_interval` the audio so
 //! far is decoded again on a blocking thread, never on the network task, and
-//! the words two decodes agree on are sent as `stable`. Parakeet is an
+//! the words two decodes agree on are sent as `stable`. A decode that took
+//! longer than half the interval delays the next one, so the recognizer is
+//! busy at most half the time. Parakeet is an
 //! offline recognizer, so each decode starts from the beginning of the
 //! unsettled audio. At `stop` the remaining audio is decoded once more (or
 //! the last decode is reused when it already covered every sample), then
@@ -174,6 +176,11 @@ impl Session {
                 done = async { self.job.as_mut().expect("guarded").await }, if self.job.is_some() => {
                     self.job = None;
                     self.transcript.apply(done)?;
+                    // Leave the recognizer idle at least as long as it just
+                    // worked. Long dictations otherwise decode back to back
+                    // (on the processor, past ~10 s of audio), and `stop`
+                    // then nearly always waits for a decode in progress.
+                    next_decode = next_decode.max(Instant::now() + Duration::from_secs_f64(self.transcript.last_ms / 1000.0));
                     if let Some((stable, tentative)) = partials.update(words(&self.transcript.text())) {
                         send(socket, &ServerMessage::Partial { stable, tentative }).await?;
                     }
@@ -266,6 +273,7 @@ struct Transcript {
     decodes: usize,
     decode_ms: f64,
     longest_ms: f64,
+    last_ms: f64,
 }
 
 impl Transcript {
@@ -312,6 +320,7 @@ impl Transcript {
         self.decodes += 1;
         self.decode_ms += done.ms;
         self.longest_ms = self.longest_ms.max(done.ms);
+        self.last_ms = done.ms;
         let Job { start, end, settle_next } = done.job;
         log::debug!(
             "decode {} {:.2} s ({:.2}..{:.2} s) in {:.0} ms",

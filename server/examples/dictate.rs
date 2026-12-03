@@ -5,7 +5,10 @@
 //!       [--token-file PATH] [--frame-ms 20] [--json] [--trace] [--timings MODEL_DIR]
 //!       clip.wav [clip2.wav ...]
 //!
-//! `--trace` prints every partial with its arrival time.
+//! `--trace` prints every partial with its arrival time. `--tail-ms N` sends
+//! a random 0 to N ms of silence after the clip before `stop`, as a key
+//! released a moment after speaking would, so `stop` lands at a random
+//! point of the server's decode cycle.
 //!
 //! For `clip.wav`, a `clip.txt` beside it is taken as the reference text and
 //! the word errors against it are counted (case and punctuation ignored).
@@ -36,12 +39,13 @@ struct Options {
     frame_ms: u64,
     json: bool,
     trace: bool,
+    tail_ms: u64,
     timings: Option<sherpa_onnx::OfflineRecognizer>,
     files: Vec<PathBuf>,
 }
 
 fn options() -> Result<Options, String> {
-    let mut o = Options { url: "ws://127.0.0.1:8765/dictate".into(), token: None, frame_ms: 20, json: false, trace: false, timings: None, files: vec![] };
+    let mut o = Options { url: "ws://127.0.0.1:8765/dictate".into(), token: None, frame_ms: 20, json: false, trace: false, tail_ms: 0, timings: None, files: vec![] };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -53,6 +57,7 @@ fn options() -> Result<Options, String> {
             "--frame-ms" => o.frame_ms = args.next().and_then(|v| v.parse().ok()).ok_or("--frame-ms needs a number")?,
             "--json" => o.json = true,
             "--trace" => o.trace = true,
+            "--tail-ms" => o.tail_ms = args.next().and_then(|v| v.parse().ok()).ok_or("--tail-ms needs a number")?,
             "--timings" => o.timings = Some(timing_recognizer(&args.next().ok_or("--timings needs a model directory")?)?),
             _ => o.files.push(PathBuf::from(a)),
         }
@@ -89,7 +94,11 @@ enum Event {
 
 async fn dictate(o: &Options, file: &Path) -> Result<Report, String> {
     let audio = chirp_server::engine::read_wav(file)?;
-    let pcm: Vec<i16> = audio.iter().map(|s| (s * 32768.0).clamp(-32768.0, 32767.0) as i16).collect();
+    let mut pcm: Vec<i16> = audio.iter().map(|s| (s * 32768.0).clamp(-32768.0, 32767.0) as i16).collect();
+    if o.tail_ms > 0 {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as u64;
+        pcm.resize(pcm.len() + (nanos % (o.tail_ms + 1)) as usize * 16, 0);
+    }
     let seconds = pcm.len() as f64 / 16000.0;
     let reference = std::fs::read_to_string(file.with_extension("txt")).ok();
 
